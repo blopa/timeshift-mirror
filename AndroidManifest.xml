@@ -7,6 +7,12 @@
     <!-- minSdkVersion / targetSdkVersion are set per variant by build.sh -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- sound in saved clips; without it they are silent -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- saving clips to the gallery; Android 10+ needs no permission for that -->
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
 
     <application
         android:label="Timeshift Mirror"

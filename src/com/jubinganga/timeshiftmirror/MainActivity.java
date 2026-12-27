@@ -31,6 +31,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,6 +44,8 @@ import java.util.Locale;
  * Frames go into a native ring buffer (jni/timeshiftmirror.c); a render thread asks
  * the buffer for "the frame from N seconds ago" and the view draws it. An optional
  * small live view in the top right draws the newest frame from the same buffer.
+ * A {@link ClipRecorder} also keeps a compressed copy with sound, from which the
+ * last minute up to what is on screen can be saved as a video.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "TimeshiftMirror";
@@ -55,6 +58,13 @@ public class MainActivity extends Activity {
     private static final int[] TARGET_FPS = {15, 10, 5};
     /** Longer side of the live view picture. */
     private static final int LIVE_DP = 128;
+    /** Length of a saved clip. */
+    private static final int CLIP_S = 60;
+    /**
+     * Preview frames reach us this long after they were taken; video timestamps are
+     * moved back by it to line up with the sound. An estimate that varies by device.
+     */
+    private static final long CAMERA_LATENCY_US = 80000;
 
     private static final int[] ORIENT_MODES = {
         ActivityInfo.SCREEN_ORIENTATION_SENSOR,
@@ -76,7 +86,7 @@ public class MainActivity extends Activity {
     private boolean mirror = false;
     private boolean fill = false;   // false = fit (black bars), true = fill (crop)
     private volatile boolean liveOn; // small undelayed picture in the corner
-    private boolean askedForCamera; // the permission dialog is shown at most once per launch
+    private boolean askedForPermissions; // the permission dialog is shown at most once per launch
 
     // ---- camera / pipeline state ----------------------------------------
     private Camera camera;
@@ -91,6 +101,9 @@ public class MainActivity extends Activity {
     private volatile Bitmap shown;
     private final Bitmap[] liveBitmaps = new Bitmap[3];  // made on first use
     private volatile Bitmap liveShown;
+    private ClipRecorder recorder;              // outlives camera restarts, not a pause
+    private volatile long shownAtUs;            // capture time of the frame on screen, 0 = none
+    private boolean saving;
 
     // ---- views ----------------------------------------------------------
     private VideoView video;
@@ -100,7 +113,8 @@ public class MainActivity extends Activity {
     private int panelHeightPx;          // last laid-out height of the open panel
     private TextView statusTitle, statusDetail, problemTitle, problemBody;
     private ProgressBar bufferBar;
-    private TextView delayLabel;
+    private TextView delayLabel, saveLabel;
+    private PlatedLayout saveButton;
     private SeekBar seek;
     private LinearLayout controlsA, controlsB;
     private Tile tileCamera, tileOrient, tileRotate, tileMirror, tileScale, tileLive;
@@ -132,33 +146,47 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         hideSystemUi();
-        if (!hasCameraPermission()) return;
+        if (!checkPermissions()) return;
         startCamera();
     }
 
     /**
-     * Android 6+ (API 23) makes CAMERA a runtime permission for apps that target
-     * it; older systems grant it at install time. The permission dialog pauses and
-     * resumes this activity, so onResume() simply checks again afterwards.
+     * Android 6+ (API 23) makes these runtime permissions for apps that target it;
+     * older systems grant them at install time. The permission dialog pauses and
+     * resumes this activity, so onResume() simply checks again afterwards. All are
+     * asked for at once: a dialog later on would pause the app and drop the clip
+     * history. Only the camera is essential.
      */
-    private boolean hasCameraPermission() {
+    private boolean checkPermissions() {
         if (Build.VERSION.SDK_INT < 23) return true;
-        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            return true;
+        List<String> missing = new ArrayList<String>();
+        if (!granted(Manifest.permission.CAMERA)) missing.add(Manifest.permission.CAMERA);
+        if (!granted(Manifest.permission.RECORD_AUDIO)) missing.add(Manifest.permission.RECORD_AUDIO);
+        if (Build.VERSION.SDK_INT < 29 && !granted(Manifest.permission.WRITE_EXTERNAL_STORAGE)) {
+            missing.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
-        if (!askedForCamera) {
-            askedForCamera = true;
-            requestPermissions(new String[] { Manifest.permission.CAMERA }, 1);
-        } else {
+        if (!missing.isEmpty() && !askedForPermissions) {
+            askedForPermissions = true;
+            requestPermissions(missing.toArray(new String[0]), 1);
+            return false;
+        }
+        if (!granted(Manifest.permission.CAMERA)) {
             showProblem("Camera permission denied",
                 "Allow it in the system settings for this app.");
+            return false;
         }
-        return false;
+        return true;
+    }
+
+    private boolean granted(String permission) {
+        return Build.VERSION.SDK_INT < 23
+            || checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED;
     }
 
     @Override
     protected void onPause() {
         stopCamera();
+        releaseRecorder();                     // nothing is recorded in the background
         super.onPause();
     }
 
@@ -413,6 +441,23 @@ public class MainActivity extends Activity {
         cb.topMargin = dp(4);
         panel.addView(controlsB, cb);
 
+        saveButton = new PlatedLayout(this, dp(Scope.PLATE_SM));
+        saveButton.setFace(face(Scope.PRIMARY, false, 3, 8, "save", true));
+        saveButton.padFace(dp(10), dp(10), dp(10), dp(10));
+        saveButton.setGravity(Gravity.CENTER);
+        saveButton.setClickable(true);
+        saveButton.setFocusable(true);
+        saveButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveClip(); }
+        });
+        saveLabel = text(15, Scope.PRIMARY.ink, true);
+        saveLabel.setText("Save last 1 min");
+        saveButton.addView(saveLabel, wrap());
+        LinearLayout.LayoutParams sv = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sv.topMargin = dp(4);
+        panel.addView(saveButton, sv);
+
         root.addView(panel, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
@@ -568,6 +613,65 @@ public class MainActivity extends Activity {
     }
 
     // =====================================================================
+    // Saving clips
+    // =====================================================================
+
+    /** Save the minute that ends with the frame on screen right now. */
+    private void saveClip() {
+        if (saving) return;
+        long end = shownAtUs;
+        if (recorder != null && recorder.videoFailed()) {
+            toast("This device cannot record video clips");
+            return;
+        }
+        final ClipRecorder.Clip clip = recorder == null || end == 0
+            ? null : recorder.snapshot(end, CLIP_S * 1000000L);
+        if (clip == null) {
+            toast("Nothing on screen to save yet");
+            return;
+        }
+        setSaving(true);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String message;
+                try {
+                    String where = ClipWriter.save(getApplicationContext(), clip);
+                    message = "Saved " + Math.round(clip.durationMs() / 1000f) + " s"
+                        + (clip.audioFormat == null ? " without sound" : "") + " to " + where;
+                } catch (Exception e) {
+                    Log.e(TAG, "saving the clip failed", e);
+                    message = "Could not save the video: " + e.getMessage();
+                }
+                Log.i(TAG, message);
+                final String result = message;
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        setSaving(false);
+                        toast(result);
+                    }
+                });
+            }
+        }, "timeshiftmirror-save").start();
+    }
+
+    private void setSaving(boolean on) {
+        saving = on;
+        saveButton.setEnabled(!on);
+        saveLabel.setText(on ? "Saving\u2026" : "Save last 1 min");
+    }
+
+    private void toast(String message) {
+        Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+    }
+
+    private void releaseRecorder() {
+        if (recorder != null) {
+            recorder.release();
+            recorder = null;
+        }
+    }
+
+    // =====================================================================
     // Video view
     // =====================================================================
 
@@ -676,9 +780,11 @@ public class MainActivity extends Activity {
         stopCamera();
         shown = null;
         liveShown = null;
+        shownAtUs = 0;
 
         int n = Camera.getNumberOfCameras();
         if (n == 0) {
+            releaseRecorder();
             showProblem("No camera found", "This device reports no camera.");
             return;
         }
@@ -688,6 +794,7 @@ public class MainActivity extends Activity {
             camera = Camera.open(cameraIndex);
         } catch (RuntimeException e) {
             camera = null;
+            releaseRecorder();
             showProblem("Cannot open the camera", e.getMessage());
             return;
         }
@@ -725,11 +832,25 @@ public class MainActivity extends Activity {
                 showProblem("Not enough memory",
                     "A " + delaySec + " s delay does not fit (code " + rc + "). Try a shorter delay.");
                 releaseCamera();
+                releaseRecorder();
                 return;
             }
             for (int i = 0; i < bitmaps.length; i++) {
                 bitmaps[i] = Bitmap.createBitmap(prevW, prevH, Bitmap.Config.ARGB_8888);
             }
+
+            // Keep the history across a restart unless the picture format changed:
+            // one video file cannot mix sizes.
+            if (recorder != null && (recorder.width != prevW || recorder.height != prevH
+                    || recorder.fps != prevFps || recorder.cameraIndex != cameraIndex)) {
+                releaseRecorder();
+            }
+            if (recorder == null) {
+                recorder = new ClipRecorder(prevW, prevH, prevFps, cameraIndex,
+                    granted(Manifest.permission.RECORD_AUDIO));
+            }
+            // The clip ends at the delayed picture, so the delay comes on top.
+            recorder.setKeepSeconds(CLIP_S + delaySec + 3);
 
             int bufSize = prevW * prevH * ImageFormat.getBitsPerPixel(ImageFormat.NV21) / 8;
             for (int i = 0; i < 3; i++) camera.addCallbackBuffer(new byte[bufSize]);
@@ -742,6 +863,8 @@ public class MainActivity extends Activity {
                     if (t - lastPushNs >= minGapNs) {
                         lastPushNs = t;
                         Native.nPush(data);
+                        recorder.push(data, t / 1000 - CAMERA_LATENCY_US,
+                            imageRotation(), mirror);
                     }
                     cam.addCallbackBuffer(data);
                 }
@@ -753,6 +876,7 @@ public class MainActivity extends Activity {
             Log.e(TAG, "camera setup failed", e);
             showProblem("Camera setup failed", String.valueOf(e));
             releaseCamera();
+            releaseRecorder();
             Native.nRelease();
             return;
         }
@@ -842,6 +966,9 @@ public class MainActivity extends Activity {
                 convertNs += System.nanoTime() - t0;
                 converts++;
                 shown = b;
+                // Its capture time on the recorder's clock, with 5 ms of slack
+                // for the age being in whole milliseconds.
+                shownAtUs = t0 / 1000 - r * 1000L - CAMERA_LATENCY_US + 5000;
                 idx = (idx + 1) % bitmaps.length;
                 lastAge = r;
                 drawn++;
