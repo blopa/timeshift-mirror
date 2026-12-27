@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -12,6 +13,11 @@ import android.graphics.ImageFormat;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
+import android.graphics.Typeface;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.hardware.Camera;
 import android.os.Build;
 import android.os.Bundle;
@@ -20,9 +26,9 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
@@ -82,12 +88,19 @@ public class MainActivity extends Activity {
 
     // ---- views ----------------------------------------------------------
     private VideoView video;
-    private TextView status;
-    private LinearLayout panel;
+    private PlatedLayout statusChip, problemCard, panel, handle;
+    private Chevron chevron;
+    private int panelHeightPx;          // last laid-out height of the open panel
+    private TextView statusTitle, statusDetail, problemTitle, problemBody;
+    private ProgressBar bufferBar;
     private TextView delayLabel;
     private SeekBar seek;
-    private Button btnCamera, btnOrient, btnRotate, btnMirror, btnFit;
+    private LinearLayout controlsA, controlsB;
+    private Tile tileCamera, tileOrient, tileRotate, tileMirror, tileScale;
     private volatile boolean panelVisible = true;
+    /** What the status chip / problem card currently show (UI thread only). */
+    private boolean problemShown;
+    private String lastReadout = "";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -101,6 +114,7 @@ public class MainActivity extends Activity {
         extraRot = prefs.getInt("rot", 0);
         mirror = prefs.getBoolean("mirror", false);
         fill = prefs.getBoolean("fill", false);
+        panelVisible = prefs.getBoolean("panel", true);
 
         buildUi();
         setRequestedOrientation(ORIENT_MODES[orientMode]);
@@ -128,7 +142,8 @@ public class MainActivity extends Activity {
             askedForCamera = true;
             requestPermissions(new String[] { Manifest.permission.CAMERA }, 1);
         } else {
-            setStatusText("Camera permission denied. Allow it in the system settings for this app.");
+            showProblem("Camera permission denied",
+                "Allow it in the system settings for this app.");
         }
         return false;
     }
@@ -159,18 +174,8 @@ public class MainActivity extends Activity {
     // UI
     // =====================================================================
 
-    private int dp(int v) {
-        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
-    }
-
-    private Button makeButton(final Runnable onClick) {
-        Button btn = new Button(this);
-        btn.setAllCaps(false);
-        btn.setTextSize(13);
-        btn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { onClick.run(); }
-        });
-        return btn;
+    private int dp(float v) {
+        return Math.round(Scope.dp(this, v));
     }
 
     private LinearLayout row() {
@@ -178,6 +183,90 @@ public class MainActivity extends Activity {
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
         return r;
+    }
+
+    private TextView text(float sp, int color, boolean display) {
+        TextView t = new TextView(this);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setIncludeFontPadding(false);
+        if (display) {
+            t.setTypeface(Scope.display(this));
+        } else {
+            t.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+        return t;
+    }
+
+    private static LinearLayout.LayoutParams wrap() {
+        return new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+    }
+
+    private PlatedDrawable face(Scope.Tone tone, boolean plateMd, float radius, float cut,
+                                String seed, boolean pressable) {
+        return new PlatedDrawable(tone, dp(plateMd ? Scope.PLATE_MD : Scope.PLATE_SM),
+            dp(Scope.OUTLINE), dp(radius), dp(cut), seed, pressable, -1, -1);
+    }
+
+    /** A control: a small caption over a value, lime while switched on. */
+    private final class Tile {
+        final PlatedLayout view;
+        private final TextView caption, value;
+        private final PlatedDrawable idleFace, onFace;
+        private boolean active;
+
+        Tile(String seed, final Runnable onClick) {
+            view = new PlatedLayout(MainActivity.this, dp(Scope.PLATE_SM));
+            idleFace = face(Scope.PAPER, false, 3, 8, seed, true);
+            onFace = face(Scope.PRIMARY, false, 3, 8, seed, true);
+            view.setFace(idleFace);
+            view.padFace(dp(10), dp(7), dp(10), dp(7));
+            view.setClickable(true);
+            view.setFocusable(true);
+            view.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { onClick.run(); }
+            });
+
+            caption = text(11, Scope.TEXT_SECONDARY, false);
+            caption.setTypeface(Typeface.DEFAULT);
+            caption.setSingleLine();
+            value = text(14, Scope.TEXT_PRIMARY, true);
+            value.setMaxLines(2);
+            LinearLayout.LayoutParams vp = wrap();
+            vp.topMargin = dp(3);
+            view.addView(caption, wrap());
+            view.addView(value, vp);
+        }
+
+        void set(String cap, String val, boolean on) {
+            caption.setText(cap);
+            value.setText(val);
+            view.setContentDescription(cap + ", " + val);
+            if (on != active || view.getBackground() == null) {
+                active = on;
+                view.setFace(on ? onFace : idleFace);
+                caption.setTextColor(on ? Scope.PRIMARY.inkSoft : Scope.TEXT_SECONDARY);
+                value.setTextColor(on ? Scope.PRIMARY.ink : Scope.TEXT_PRIMARY);
+            }
+        }
+    }
+
+    /** Rounded track with a lime fill, used by the delay slider and the buffer meter. */
+    private LayerDrawable bar(float heightDp) {
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(Scope.HAIRLINE);
+        track.setCornerRadius(dp(heightDp / 2));
+        track.setSize(-1, dp(heightDp));
+        GradientDrawable lime = new GradientDrawable();
+        lime.setColor(Scope.LIME);
+        lime.setCornerRadius(dp(heightDp / 2));
+        lime.setSize(-1, dp(heightDp));
+        LayerDrawable layers = new LayerDrawable(new Drawable[] {
+            track, new ClipDrawable(lime, Gravity.START, ClipDrawable.HORIZONTAL) });
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        return layers;
     }
 
     private void buildUi() {
@@ -191,30 +280,86 @@ public class MainActivity extends Activity {
         root.addView(video, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        status = new TextView(this);
-        status.setTextColor(Color.WHITE);
-        status.setTextSize(14);
-        status.setShadowLayer(4, 0, 0, Color.BLACK);
-        status.setPadding(dp(12), dp(8), dp(12), dp(8));
+        // ---- status chip (top left) ----
+        statusChip = new PlatedLayout(this, dp(Scope.PLATE_SM));
+        statusChip.setFace(face(Scope.DARK, false, 3, 8, "status", false));
+        statusChip.padFace(dp(12), dp(8), dp(12), dp(8));
+        statusTitle = text(14, Scope.TEXT_PRIMARY, true);
+        statusDetail = text(12, Scope.TEXT_SECONDARY, false);
+        statusDetail.setTypeface(Typeface.DEFAULT);
+        bufferBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bufferBar.setIndeterminate(false);
+        bufferBar.setMax(1000);
+        bufferBar.setProgressDrawable(bar(6));
+        statusChip.setMinimumWidth(dp(150));
+        statusChip.addView(statusTitle, wrap());
+        LinearLayout.LayoutParams dp1 = wrap();
+        dp1.topMargin = dp(3);
+        statusChip.addView(statusDetail, dp1);
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(6));
+        bp.topMargin = dp(8);
+        statusChip.addView(bufferBar, bp);
+        statusChip.setVisibility(View.GONE);   // shown by the first readout
         FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.TOP | Gravity.START);
-        root.addView(status, sp);
+        sp.setMargins(dp(14), dp(14), dp(14), dp(14));
+        root.addView(statusChip, sp);
 
-        panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(0xCC000000);
-        panel.setPadding(dp(12), dp(8), dp(12), dp(8));
+        // ---- problem card (centre) ----
+        problemCard = new PlatedLayout(this, dp(Scope.PLATE_MD));
+        problemCard.setFace(face(Scope.PROBLEM, true, 6, 0, "problem", false));
+        problemCard.padFace(dp(18), dp(16), dp(18), dp(16));
+        problemTitle = text(20, Scope.TEXT_PRIMARY, true);
+        problemBody = text(14, Scope.TEXT_SECONDARY, false);
+        problemBody.setTypeface(Typeface.DEFAULT);
+        problemBody.setMaxWidth(dp(300));
+        problemBody.setLineSpacing(0, 1.1f);
+        problemCard.addView(problemTitle, wrap());
+        LinearLayout.LayoutParams pb = wrap();
+        pb.topMargin = dp(8);
+        problemCard.addView(problemBody, pb);
+        problemCard.setVisibility(View.GONE);
+        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER);
+        cp.setMargins(dp(24), dp(24), dp(24), dp(24));
+        root.addView(problemCard, cp);
+
+        // ---- control panel (bottom) ----
+        panel = new PlatedLayout(this, dp(Scope.PLATE_MD));
+        panel.setFace(face(Scope.DARK, true, 14, 0, "panel", false));
+        panel.padFace(dp(14), dp(12), dp(14) - dp(Scope.PLATE_SM), dp(14) - dp(Scope.PLATE_SM));
 
         LinearLayout r1 = row();
-        delayLabel = new TextView(this);
-        delayLabel.setTextColor(Color.WHITE);
-        delayLabel.setTextSize(16);
-        delayLabel.setMinWidth(dp(110));
-        r1.addView(delayLabel);
+        LinearLayout delayBlock = new LinearLayout(this);
+        delayBlock.setOrientation(LinearLayout.VERTICAL);
+        delayBlock.setMinimumWidth(dp(86));
+        TextView delayCaption = text(11, Scope.TEXT_SECONDARY, false);
+        delayCaption.setTypeface(Typeface.DEFAULT);
+        delayCaption.setText("Delay");
+        LinearLayout figure = new LinearLayout(this);
+        figure.setOrientation(LinearLayout.HORIZONTAL);
+        delayLabel = text(30, Scope.TEXT_PRIMARY, true);
+        TextView unit = text(13, Scope.TEXT_SECONDARY, false);
+        unit.setText(" s");
+        figure.addView(delayLabel, wrap());
+        figure.addView(unit, wrap());
+        delayBlock.addView(delayCaption, wrap());
+        delayBlock.addView(figure, wrap());
+        r1.addView(delayBlock, wrap());
+
         seek = new SeekBar(this);
         seek.setMax(MAX_DELAY_S - 1);          // progress 0..59  ->  1..60 s
         seek.setProgress(delaySec - 1);
+        seek.setProgressDrawable(bar(8));
+        int thumbSize = dp(26);
+        seek.setThumb(new PlatedDrawable(Scope.PRIMARY, dp(3), dp(Scope.OUTLINE), dp(8), 0, null,
+            true, thumbSize, thumbSize));
+        seek.setThumbOffset(thumbSize / 2);
+        seek.setPadding(thumbSize / 2, 0, thumbSize / 2, 0);
+        if (Build.VERSION.SDK_INT >= 21) seek.setSplitTrack(false);
         seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean user) {
                 updateDelayLabel(p + 1);
@@ -229,45 +374,124 @@ public class MainActivity extends Activity {
         r1.addView(seek, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         panel.addView(r1);
 
-        LinearLayout r2 = row();
-        btnCamera = makeButton(new Runnable() { @Override public void run() { nextCamera(); } });
-        btnOrient = makeButton(new Runnable() { @Override public void run() { nextOrientation(); } });
-        btnRotate = makeButton(new Runnable() { @Override public void run() { nextRotation(); } });
-        btnMirror = makeButton(new Runnable() { @Override public void run() { toggleMirror(); } });
-        btnFit    = makeButton(new Runnable() { @Override public void run() { toggleFit(); } });
-        Button[] all = {btnCamera, btnOrient, btnRotate, btnMirror, btnFit};
-        for (Button x : all) {
-            r2.addView(x, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        }
-        panel.addView(r2);
+        tileCamera = new Tile("camera", new Runnable() { @Override public void run() { nextCamera(); } });
+        tileOrient = new Tile("screen", new Runnable() { @Override public void run() { nextOrientation(); } });
+        tileRotate = new Tile("rotate", new Runnable() { @Override public void run() { nextRotation(); } });
+        tileMirror = new Tile("mirror", new Runnable() { @Override public void run() { toggleMirror(); } });
+        tileScale  = new Tile("scale",  new Runnable() { @Override public void run() { toggleFit(); } });
+        controlsA = row();
+        controlsB = row();
+        LinearLayout.LayoutParams ca = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ca.topMargin = dp(10);
+        panel.addView(controlsA, ca);
+        LinearLayout.LayoutParams cb = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cb.topMargin = dp(4);
+        panel.addView(controlsB, cb);
 
-        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
+        root.addView(panel, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM);
-        root.addView(panel, pp);
+            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
 
+        // ---- show / hide handle ----
+        // Open: a pill just above the panel (chevron down). Hidden: a pill at the bottom
+        // edge (chevron up), so the picture gets the whole display and the way back stays visible.
+        handle = new PlatedLayout(this, dp(Scope.PLATE_SM));
+        handle.setFace(face(Scope.DARK, false, 3, 8, "handle", true));
+        handle.padFace(dp(22), dp(11), dp(22), dp(11));
+        handle.setGravity(Gravity.CENTER);
+        chevron = new Chevron(this);
+        handle.addView(chevron, new LinearLayout.LayoutParams(dp(22), dp(11)));
+        handle.setClickable(true);
+        handle.setFocusable(true);
+        handle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { setPanelVisible(!panelVisible); }
+        });
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        hp.setMargins(dp(12), dp(12), dp(12), dp(12));
+        root.addView(handle, hp);
+        panel.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b,
+                                                 int ol, int ot, int or, int ob) {
+                int h = b - t;
+                if (panelVisible && h > 0 && h != panelHeightPx) {
+                    panelHeightPx = h;
+                    handle.setTranslationY(-(h + dp(8)));
+                }
+            }
+        });
+
+        layoutControls(getResources().getConfiguration().screenWidthDp);
         updateDelayLabel(delaySec);
         refreshButtonLabels();
+        applyPanelState();
         setContentView(root);
+    }
+
+    /** Five controls in one row on wide screens, three plus two on narrow ones. */
+    private void layoutControls(int widthDp) {
+        boolean wide = widthDp >= 560;
+        int panelMargin = dp(12);
+        FrameLayout.LayoutParams pp = (FrameLayout.LayoutParams) panel.getLayoutParams();
+        pp.width = wide ? dp(Math.min(widthDp - 24, 680)) : FrameLayout.LayoutParams.MATCH_PARENT;
+        pp.setMargins(panelMargin, panelMargin, panelMargin, panelMargin);
+        panel.setLayoutParams(pp);
+
+        controlsA.removeAllViews();
+        controlsB.removeAllViews();
+        Tile[] tiles = { tileCamera, tileOrient, tileRotate, tileMirror, tileScale };
+        int inFirstRow = wide ? tiles.length : 3;
+        for (int i = 0; i < tiles.length; i++) {
+            boolean first = i < inFirstRow;
+            boolean lastInRow = first ? i == inFirstRow - 1 : i == tiles.length - 1;
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+            lp.rightMargin = lastInRow ? 0 : dp(4);
+            (first ? controlsA : controlsB).addView(tiles[i].view, lp);
+        }
+        controlsB.setVisibility(wide ? View.GONE : View.VISIBLE);
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        layoutControls(newConfig.screenWidthDp);
     }
 
     private void setPanelVisible(boolean visible) {
         panelVisible = visible;
-        panel.setVisibility(visible ? View.VISIBLE : View.GONE);
+        prefs.edit().putBoolean("panel", visible).apply();
+        applyPanelState();
+    }
+
+    private void applyPanelState() {
+        panel.setVisibility(panelVisible ? View.VISIBLE : View.GONE);
+        chevron.setPointsUp(!panelVisible);
+        handle.setContentDescription(panelVisible ? "Hide controls" : "Show controls");
+        handle.setTranslationY(panelVisible ? -(panelHeightPx + dp(8)) : 0);
+        applyStatusVisibility();
     }
 
     private void updateDelayLabel(int s) {
-        delayLabel.setText("Delay: " + s + " s");
+        delayLabel.setText(String.valueOf(s));
     }
 
     private void refreshButtonLabels() {
         int n = Math.max(1, Camera.getNumberOfCameras());
-        btnCamera.setText("Camera " + (cameraIndex + 1) + "/" + n
-            + (camFront ? " (front)" : ""));
-        btnOrient.setText("Screen: " + ORIENT_NAMES[orientMode]);
-        btnRotate.setText("Rotate: " + extraRot + "\u00b0");
-        btnMirror.setText("Mirror: " + (mirror ? "on" : "off"));
-        btnFit.setText(fill ? "Fill" : "Fit");
+        boolean front = false;
+        if (Camera.getNumberOfCameras() > 0) {
+            Camera.CameraInfo info = new Camera.CameraInfo();
+            Camera.getCameraInfo(Math.min(cameraIndex, n - 1), info);
+            front = info.facing == Camera.CameraInfo.CAMERA_FACING_FRONT;
+        }
+        tileCamera.set("Camera " + (cameraIndex + 1) + "/" + n, front ? "Front" : "Back", false);
+        tileOrient.set("Screen", ORIENT_NAMES[orientMode], false);
+        tileRotate.set("Rotate", extraRot + "\u00b0", false);
+        tileMirror.set("Mirror", mirror ? "On" : "Off", mirror);
+        tileScale.set("Scale", fill ? "Fill" : "Fit", fill);
     }
 
     private void nextCamera() {
@@ -333,14 +557,20 @@ public class MainActivity extends Activity {
     private final class VideoView extends View {
         private final Matrix matrix = new Matrix();
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final BackdropPattern pattern = new BackdropPattern(MainActivity.this);
 
         VideoView() {
             super(MainActivity.this);
         }
 
         @Override
+        protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+            pattern.build(w, h);
+        }
+
+        @Override
         protected void onDraw(Canvas canvas) {
-            canvas.drawColor(Color.BLACK);
+            pattern.draw(canvas);
             Bitmap b = shown;
             if (b == null) return;
 
@@ -371,7 +601,7 @@ public class MainActivity extends Activity {
 
         int n = Camera.getNumberOfCameras();
         if (n == 0) {
-            setStatusText("No camera found");
+            showProblem("No camera found", "This device reports no camera.");
             return;
         }
         if (cameraIndex >= n) cameraIndex = 0;
@@ -380,7 +610,7 @@ public class MainActivity extends Activity {
             camera = Camera.open(cameraIndex);
         } catch (RuntimeException e) {
             camera = null;
-            setStatusText("Cannot open the camera: " + e.getMessage());
+            showProblem("Cannot open the camera", e.getMessage());
             return;
         }
 
@@ -414,7 +644,8 @@ public class MainActivity extends Activity {
             int capacity = (delaySec + 2) * prevFps + 2;
             int rc = Native.nInit(prevW, prevH, capacity);
             if (rc != 0) {
-                setStatusText("Not enough memory for a " + delaySec + " s delay (" + rc + ")");
+                showProblem("Not enough memory",
+                    "A " + delaySec + " s delay does not fit (code " + rc + "). Try a shorter delay.");
                 releaseCamera();
                 return;
             }
@@ -442,7 +673,7 @@ public class MainActivity extends Activity {
             camera.startPreview();
         } catch (Exception e) {
             Log.e(TAG, "camera setup failed", e);
-            setStatusText("Camera setup failed: " + e);
+            showProblem("Camera setup failed", String.valueOf(e));
             releaseCamera();
             Native.nRelease();
             return;
@@ -542,15 +773,16 @@ public class MainActivity extends Activity {
             long now = SystemClock.uptimeMillis();
             if (now - lastStatus >= 300) {
                 lastStatus = now;
-                String msg;
                 if (r < 0 && lastAge == 0) {
-                    msg = String.format(Locale.US, "Filling buffer: %.1f / %d s",
-                        Native.nBufferedMs() / 1000f, delaySec);
+                    long buffered = Native.nBufferedMs();
+                    showReadout("Filling buffer",
+                        String.format(Locale.US, "%.1f / %d s", buffered / 1000f, delaySec),
+                        buffered / (delaySec * 1000f));
                 } else {
-                    msg = String.format(Locale.US, "Delay %d s \u2022 showing %.1f s ago \u2022 %dx%d @%d",
-                        delaySec, lastAge / 1000f, prevW, prevH, prevFps);
+                    showReadout(String.format(Locale.US, "Showing %.1f s ago", lastAge / 1000f),
+                        String.format(Locale.US, "%d s delay \u00b7 %dx%d @%d fps",
+                            delaySec, prevW, prevH, prevFps), -1f);
                 }
-                setStatusText(msg);
             }
             if (now - drawnSince >= 5000) {
                 Log.i(TAG, "shown fps=" + String.format(Locale.US, "%.1f", drawn * 1000f / (now - drawnSince))
@@ -565,13 +797,51 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void setStatusText(final String msg) {
+    /**
+     * The chip in the top left: a headline, a detail line and, while the delay buffer is
+     * still filling, a progress bar (`progress` 0..1; negative hides it).
+     */
+    private void showReadout(final String title, final String detail, final float progress) {
+        final String key = title + "|" + detail;
         runOnUiThread(new Runnable() {
             @Override public void run() {
-                status.setText(msg);
-                status.setVisibility(panelVisible || shown == null ? View.VISIBLE : View.GONE);
+                if (problemShown) {
+                    problemShown = false;
+                    problemCard.setVisibility(View.GONE);
+                    lastReadout = "";
+                }
+                if (!key.equals(lastReadout)) {
+                    lastReadout = key;
+                    statusTitle.setText(title);
+                    statusDetail.setText(detail);
+                }
+                bufferBar.setVisibility(progress >= 0f ? View.VISIBLE : View.GONE);
+                if (progress >= 0f) {
+                    bufferBar.setProgress(Math.round(Math.min(1f, progress) * bufferBar.getMax()));
+                }
+                applyStatusVisibility();
             }
         });
+    }
+
+    /** Something stops the camera from working: a centred card instead of the chip. */
+    private void showProblem(final String title, final String body) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                problemShown = true;
+                lastReadout = "";
+                problemTitle.setText(title);
+                problemBody.setText(body);
+                problemBody.setVisibility(body == null || body.length() == 0 ? View.GONE : View.VISIBLE);
+                applyStatusVisibility();
+            }
+        });
+    }
+
+    private void applyStatusVisibility() {
+        problemCard.setVisibility(problemShown ? View.VISIBLE : View.GONE);
+        statusChip.setVisibility(!problemShown && (panelVisible || shown == null)
+            ? View.VISIBLE : View.GONE);
     }
 
     private void releaseCamera() {

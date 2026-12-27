@@ -70,8 +70,10 @@ build() {
     javac --release 8 -Xlint:-options -classpath "$JAR" -d "$OUT/classes" src/com/jubinganga/timeshiftmirror/*.java
     "$BT/d8" --min-api "$MIN_SDK" --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 
-    # 3. Manifest -> base apk, then add classes.dex and the native libraries
-    "$BT/aapt2" link -o "$OUT/apk/base.apk" -I "$JAR" --manifest AndroidManifest.xml \
+    # 3. Manifest + launcher icon (res/) + assets (the Rubik display font) -> base apk,
+    #    then add classes.dex and the native libraries
+    "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
+    "$BT/aapt2" link -o "$OUT/apk/base.apk" -I "$JAR" --manifest AndroidManifest.xml -A assets "$OUT/res.zip" \
         --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" --version-code 1 --version-name 1.0
     cp "$OUT/dex/classes.dex" "$OUT/apk/classes.dex"
     mkdir -p "$OUT/apk/lib" && cp -r "$OUT"/lib/* "$OUT/apk/lib/"
