@@ -1,7 +1,8 @@
 /*
  * Timeshift Mirror core: a ring buffer of camera preview frames (NV21) and an
  * NV21 -> RGBA converter. The Java side pushes frames in as they arrive and
- * asks for "the frame from `delayMs` ago" on a render thread.
+ * asks for "the frame from `delayMs` ago" (and, for the live view, the newest
+ * one) on a render thread.
  *
  * Only libc, liblog and libjnigraphics are used, and no stdio, so the library
  * loads on Android 4.4 even though the NDK's lowest target is API 21.
@@ -29,6 +30,7 @@ static int g_next;          /* slot the next frame is written to */
 static int g_count;         /* valid frames, <= g_cap */
 static int64_t g_pushed;    /* frames ever pushed since init */
 static int64_t g_last_seq = -1;
+static int64_t g_live_seq = -1;
 
 static int64_t now_ns(void)
 {
@@ -94,6 +96,7 @@ static void release_locked(void)
     g_next = g_count = 0;
     g_pushed = 0;
     g_last_seq = -1;
+    g_live_seq = -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -206,6 +209,41 @@ Java_com_jubinganga_timeshiftmirror_Native_nRender(JNIEnv *env, jclass cls,
 
     int64_t age_ms = (now - ts) / 1000000LL;
     return (jint)(age_ms < 1 ? 1 : age_ms);
+}
+
+/*
+ * Draw the newest frame into `bmp`, for the live view. Call it from the same
+ * thread as nRender: the two share g_scratch.
+ * Returns: -1 no frame yet, 0 same frame as last time, 1 a new frame was drawn.
+ */
+JNIEXPORT jint JNICALL
+Java_com_jubinganga_timeshiftmirror_Native_nRenderLive(JNIEnv *env, jclass cls, jobject bmp)
+{
+    (void)cls;
+    AndroidBitmapInfo info;
+    if (AndroidBitmap_getInfo(env, bmp, &info) != ANDROID_BITMAP_RESULT_SUCCESS
+        || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888)
+        return -3;
+
+    pthread_mutex_lock(&g_lock);
+    if (!g_frames || g_count == 0 || (int)info.width != g_w || (int)info.height != g_h) {
+        pthread_mutex_unlock(&g_lock);
+        return -1;
+    }
+    if (g_pushed - 1 == g_live_seq) {
+        pthread_mutex_unlock(&g_lock);
+        return 0;
+    }
+    memcpy(g_scratch, g_frames + (size_t)slot_of(g_count - 1) * g_size, g_size);
+    g_live_seq = g_pushed - 1;
+    pthread_mutex_unlock(&g_lock);
+
+    void *pixels;
+    if (AndroidBitmap_lockPixels(env, bmp, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
+        return -3;
+    nv21_to_rgba(g_scratch, g_w, g_h, (uint32_t *)pixels, (int)(info.stride / 4));
+    AndroidBitmap_unlockPixels(env, bmp);
+    return 1;
 }
 
 /* How old the oldest buffered frame is, in ms (0 when empty). */

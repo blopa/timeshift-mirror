@@ -19,6 +19,9 @@ final class Native {
     /** -1 buffering, 0 unchanged, >0 drew a frame that many ms old. */
     static native int nRender(Bitmap rgba8888, long delayMs);
 
+    /** Draw the newest frame: -1 none yet, 0 unchanged, 1 drawn. Same thread as nRender. */
+    static native int nRenderLive(Bitmap rgba8888);
+
     static native int nBufferedMs();
 
     static native void nRelease();

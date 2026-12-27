@@ -41,7 +41,8 @@ import java.util.Locale;
 /**
  * Shows the camera full screen, delayed by a user-chosen number of seconds.
  * Frames go into a native ring buffer (jni/timeshiftmirror.c); a render thread asks
- * the buffer for "the frame from N seconds ago" and the view draws it.
+ * the buffer for "the frame from N seconds ago" and the view draws it. An optional
+ * small live view in the top right draws the newest frame from the same buffer.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "TimeshiftMirror";
@@ -52,6 +53,8 @@ public class MainActivity extends Activity {
     private static final int MAX_PREVIEW_AREA = 640 * 480;
     /** Frame rates kept in the buffer, best first. */
     private static final int[] TARGET_FPS = {15, 10, 5};
+    /** Longer side of the live view picture. */
+    private static final int LIVE_DP = 128;
 
     private static final int[] ORIENT_MODES = {
         ActivityInfo.SCREEN_ORIENTATION_SENSOR,
@@ -72,6 +75,7 @@ public class MainActivity extends Activity {
     private int extraRot = 0;       // manual rotation on top of the automatic one
     private boolean mirror = false;
     private boolean fill = false;   // false = fit (black bars), true = fill (crop)
+    private volatile boolean liveOn; // small undelayed picture in the corner
     private boolean askedForCamera; // the permission dialog is shown at most once per launch
 
     // ---- camera / pipeline state ----------------------------------------
@@ -85,10 +89,13 @@ public class MainActivity extends Activity {
     private Thread renderThread;
     private final Bitmap[] bitmaps = new Bitmap[3];
     private volatile Bitmap shown;
+    private final Bitmap[] liveBitmaps = new Bitmap[3];  // made on first use
+    private volatile Bitmap liveShown;
 
     // ---- views ----------------------------------------------------------
     private VideoView video;
-    private PlatedLayout statusChip, problemCard, panel, handle;
+    private PlatedLayout statusChip, problemCard, liveCard, panel, handle;
+    private LiveView live;
     private Chevron chevron;
     private int panelHeightPx;          // last laid-out height of the open panel
     private TextView statusTitle, statusDetail, problemTitle, problemBody;
@@ -96,7 +103,7 @@ public class MainActivity extends Activity {
     private TextView delayLabel;
     private SeekBar seek;
     private LinearLayout controlsA, controlsB;
-    private Tile tileCamera, tileOrient, tileRotate, tileMirror, tileScale;
+    private Tile tileCamera, tileOrient, tileRotate, tileMirror, tileScale, tileLive;
     private volatile boolean panelVisible = true;
     /** What the status chip / problem card currently show (UI thread only). */
     private boolean problemShown;
@@ -115,6 +122,7 @@ public class MainActivity extends Activity {
         mirror = prefs.getBoolean("mirror", false);
         fill = prefs.getBoolean("fill", false);
         panelVisible = prefs.getBoolean("panel", true);
+        liveOn = prefs.getBoolean("live", false);
 
         buildUi();
         setRequestedOrientation(ORIENT_MODES[orientMode]);
@@ -307,6 +315,20 @@ public class MainActivity extends Activity {
         sp.setMargins(dp(14), dp(14), dp(14), dp(14));
         root.addView(statusChip, sp);
 
+        // ---- live view (top right) ----
+        liveCard = new PlatedLayout(this, dp(Scope.PLATE_SM));
+        liveCard.setFace(face(Scope.DARK, false, 6, 0, "live", false));
+        liveCard.padFace(dp(4), dp(4), dp(4), dp(4));
+        liveCard.setContentDescription("Live view");
+        live = new LiveView();
+        liveCard.addView(live, wrap());
+        liveCard.setVisibility(View.GONE);     // shown once there is a frame
+        FrameLayout.LayoutParams lvp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP | Gravity.END);
+        lvp.setMargins(dp(14), dp(14), dp(14), dp(14));
+        root.addView(liveCard, lvp);
+
         // ---- problem card (centre) ----
         problemCard = new PlatedLayout(this, dp(Scope.PLATE_MD));
         problemCard.setFace(face(Scope.PROBLEM, true, 6, 0, "problem", false));
@@ -379,6 +401,7 @@ public class MainActivity extends Activity {
         tileRotate = new Tile("rotate", new Runnable() { @Override public void run() { nextRotation(); } });
         tileMirror = new Tile("mirror", new Runnable() { @Override public void run() { toggleMirror(); } });
         tileScale  = new Tile("scale",  new Runnable() { @Override public void run() { toggleFit(); } });
+        tileLive   = new Tile("live",   new Runnable() { @Override public void run() { toggleLive(); } });
         controlsA = row();
         controlsB = row();
         LinearLayout.LayoutParams ca = new LinearLayout.LayoutParams(
@@ -431,7 +454,7 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
-    /** Five controls in one row on wide screens, three plus two on narrow ones. */
+    /** Six controls in one row on wide screens, two rows of three on narrow ones. */
     private void layoutControls(int widthDp) {
         boolean wide = widthDp >= 560;
         int panelMargin = dp(12);
@@ -442,7 +465,7 @@ public class MainActivity extends Activity {
 
         controlsA.removeAllViews();
         controlsB.removeAllViews();
-        Tile[] tiles = { tileCamera, tileOrient, tileRotate, tileMirror, tileScale };
+        Tile[] tiles = { tileCamera, tileOrient, tileRotate, tileMirror, tileScale, tileLive };
         int inFirstRow = wide ? tiles.length : 3;
         for (int i = 0; i < tiles.length; i++) {
             boolean first = i < inFirstRow;
@@ -492,6 +515,7 @@ public class MainActivity extends Activity {
         tileRotate.set("Rotate", extraRot + "\u00b0", false);
         tileMirror.set("Mirror", mirror ? "On" : "Off", mirror);
         tileScale.set("Scale", fill ? "Fill" : "Fit", fill);
+        tileLive.set("Live view", liveOn ? "On" : "Off", liveOn);
     }
 
     private void nextCamera() {
@@ -517,6 +541,7 @@ public class MainActivity extends Activity {
         prefs.edit().putInt("rot", extraRot).apply();
         refreshButtonLabels();
         video.postInvalidate();
+        live.invalidate();
     }
 
     private void toggleMirror() {
@@ -524,6 +549,7 @@ public class MainActivity extends Activity {
         prefs.edit().putBoolean("mirror", mirror).apply();
         refreshButtonLabels();
         video.postInvalidate();
+        live.invalidate();
     }
 
     private void toggleFit() {
@@ -531,6 +557,14 @@ public class MainActivity extends Activity {
         prefs.edit().putBoolean("fill", fill).apply();
         refreshButtonLabels();
         video.postInvalidate();
+    }
+
+    private void toggleLive() {
+        liveOn = !liveOn;
+        prefs.edit().putBoolean("live", liveOn).apply();
+        if (!liveOn) liveShown = null;         // no stale frame when it comes back
+        refreshButtonLabels();
+        applyStatusVisibility();
     }
 
     // =====================================================================
@@ -574,20 +608,63 @@ public class MainActivity extends Activity {
             Bitmap b = shown;
             if (b == null) return;
 
-            int bw = b.getWidth(), bh = b.getHeight();
-            int rot = imageRotation();
-            boolean swap = (rot % 180) != 0;
-            float rw = swap ? bh : bw, rh = swap ? bw : bh;
-            float sx = getWidth() / rw, sy = getHeight() / rh;
-            float s = fill ? Math.max(sx, sy) : Math.min(sx, sy);
+            drawFrame(canvas, b, matrix, paint, getWidth(), getHeight(), fill);
+        }
+    }
 
-            matrix.reset();
-            matrix.postTranslate(-bw / 2f, -bh / 2f);
-            matrix.postRotate(rot);
-            if (mirror) matrix.postScale(-1f, 1f);
-            matrix.postScale(s, s);
-            matrix.postTranslate(getWidth() / 2f, getHeight() / 2f);
-            canvas.drawBitmap(b, matrix, paint);
+    /** Draw a camera frame upright (and mirrored if set), centred in a w x h area. */
+    private void drawFrame(Canvas canvas, Bitmap b, Matrix matrix, Paint paint,
+                           int w, int h, boolean crop) {
+        int bw = b.getWidth(), bh = b.getHeight();
+        int rot = imageRotation();
+        boolean swap = (rot % 180) != 0;
+        float rw = swap ? bh : bw, rh = swap ? bw : bh;
+        float sx = w / rw, sy = h / rh;
+        float s = crop ? Math.max(sx, sy) : Math.min(sx, sy);
+
+        matrix.reset();
+        matrix.postTranslate(-bw / 2f, -bh / 2f);
+        matrix.postRotate(rot);
+        if (mirror) matrix.postScale(-1f, 1f);
+        matrix.postScale(s, s);
+        matrix.postTranslate(w / 2f, h / 2f);
+        canvas.drawBitmap(b, matrix, paint);
+    }
+
+    /** The small live picture. It takes the frame's shape, so nothing is cropped. */
+    private final class LiveView extends View {
+        private final Matrix matrix = new Matrix();
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Runnable remeasure = new Runnable() {
+            @Override public void run() { requestLayout(); }
+        };
+
+        LiveView() {
+            super(MainActivity.this);
+        }
+
+        /** {width, height} in px for the current frame shape and rotation. */
+        private int[] wantedSize() {
+            Bitmap b = liveShown;
+            int bw = b == null ? 4 : b.getWidth(), bh = b == null ? 3 : b.getHeight();
+            if (imageRotation() % 180 != 0) { int t = bw; bw = bh; bh = t; }
+            float s = (float) dp(LIVE_DP) / Math.max(bw, bh);
+            return new int[] { Math.round(bw * s), Math.round(bh * s) };
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            int[] size = wantedSize();
+            setMeasuredDimension(size[0], size[1]);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            Bitmap b = liveShown;
+            if (b == null) return;
+            int[] size = wantedSize();
+            if (size[0] != getWidth() || size[1] != getHeight()) post(remeasure);
+            drawFrame(canvas, b, matrix, paint, getWidth(), getHeight(), false);
         }
     }
 
@@ -598,6 +675,7 @@ public class MainActivity extends Activity {
     private void startCamera() {
         stopCamera();
         shown = null;
+        liveShown = null;
 
         int n = Camera.getNumberOfCameras();
         if (n == 0) {
@@ -750,7 +828,7 @@ public class MainActivity extends Activity {
     private void renderLoop() {
         final long delayMs = delaySec * 1000L;
         final int sleepMs = Math.max(8, 1000 / (2 * Math.max(1, prevFps)));
-        int idx = 0;
+        int idx = 0, liveIdx = 0;
         int lastAge = 0;
         long lastStatus = 0;
         long drawn = 0, drawnSince = SystemClock.uptimeMillis();
@@ -768,6 +846,19 @@ public class MainActivity extends Activity {
                 lastAge = r;
                 drawn++;
                 video.postInvalidate();
+            }
+
+            if (liveOn) {
+                Bitmap lb = liveBitmaps[liveIdx];
+                if (lb == null) {
+                    lb = liveBitmaps[liveIdx] =
+                        Bitmap.createBitmap(prevW, prevH, Bitmap.Config.ARGB_8888);
+                }
+                if (Native.nRenderLive(lb) > 0) {
+                    liveShown = lb;
+                    liveIdx = (liveIdx + 1) % liveBitmaps.length;
+                    live.postInvalidate();
+                }
             }
 
             long now = SystemClock.uptimeMillis();
@@ -842,6 +933,9 @@ public class MainActivity extends Activity {
         problemCard.setVisibility(problemShown ? View.VISIBLE : View.GONE);
         statusChip.setVisibility(!problemShown && (panelVisible || shown == null)
             ? View.VISIBLE : View.GONE);
+        // Stays up with the controls hidden: it has its own switch.
+        liveCard.setVisibility(!problemShown && liveOn && liveShown != null
+            ? View.VISIBLE : View.GONE);
     }
 
     private void releaseCamera() {
@@ -866,6 +960,7 @@ public class MainActivity extends Activity {
         }
         Native.nRelease();
         for (int i = 0; i < bitmaps.length; i++) bitmaps[i] = null;
+        for (int i = 0; i < liveBitmaps.length; i++) liveBitmaps[i] = null;
     }
 
     private static int clamp(int v, int lo, int hi) {
