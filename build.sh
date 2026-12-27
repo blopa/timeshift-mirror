@@ -19,7 +19,7 @@ $NDK/armv7a-linux-androideabi21-clang -shared -fPIC -O3 -mfpu=neon -Wall -Wextra
 $NDK/llvm-strip --strip-unneeded $OUT/lib/armeabi-v7a/libdelaycam.so
 
 # 2. Java -> classes -> dex for Android 4.4 (API 19)
-javac --release 8 -Xlint:-options -classpath "$JAR" -d $OUT/classes src/dev/local/delaycam/*.java
+javac --release 8 -Xlint:-options -classpath "$JAR" -d $OUT/classes src/com/jubinganga/timeshiftmirror/*.java
 $BT/d8 --min-api 19 --lib "$JAR" --output $OUT/dex $(find $OUT/classes -name '*.class')
 
 # 3. Manifest -> base apk, then add classes.dex and the native library

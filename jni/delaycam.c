@@ -97,7 +97,7 @@ static void release_locked(void)
 }
 
 JNIEXPORT jint JNICALL
-Java_dev_local_delaycam_Native_nInit(JNIEnv *env, jclass cls,
+Java_com_jubinganga_timeshiftmirror_Native_nInit(JNIEnv *env, jclass cls,
                                      jint w, jint h, jint capacity)
 {
     (void)env; (void)cls;
@@ -124,7 +124,7 @@ Java_dev_local_delaycam_Native_nInit(JNIEnv *env, jclass cls,
 }
 
 JNIEXPORT void JNICALL
-Java_dev_local_delaycam_Native_nPush(JNIEnv *env, jclass cls, jbyteArray arr)
+Java_com_jubinganga_timeshiftmirror_Native_nPush(JNIEnv *env, jclass cls, jbyteArray arr)
 {
     (void)cls;
     jsize len = (*env)->GetArrayLength(env, arr);
@@ -150,7 +150,7 @@ Java_dev_local_delaycam_Native_nPush(JNIEnv *env, jclass cls, jbyteArray arr)
  * touched), >0 a new frame was drawn and this is its age in ms.
  */
 JNIEXPORT jint JNICALL
-Java_dev_local_delaycam_Native_nRender(JNIEnv *env, jclass cls,
+Java_com_jubinganga_timeshiftmirror_Native_nRender(JNIEnv *env, jclass cls,
                                        jobject bmp, jlong delayMs)
 {
     (void)cls;
@@ -210,7 +210,7 @@ Java_dev_local_delaycam_Native_nRender(JNIEnv *env, jclass cls,
 
 /* How old the oldest buffered frame is, in ms (0 when empty). */
 JNIEXPORT jint JNICALL
-Java_dev_local_delaycam_Native_nBufferedMs(JNIEnv *env, jclass cls)
+Java_com_jubinganga_timeshiftmirror_Native_nBufferedMs(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     pthread_mutex_lock(&g_lock);
@@ -222,7 +222,7 @@ Java_dev_local_delaycam_Native_nBufferedMs(JNIEnv *env, jclass cls)
 }
 
 JNIEXPORT void JNICALL
-Java_dev_local_delaycam_Native_nRelease(JNIEnv *env, jclass cls)
+Java_com_jubinganga_timeshiftmirror_Native_nRelease(JNIEnv *env, jclass cls)
 {
     (void)env; (void)cls;
     pthread_mutex_lock(&g_lock);

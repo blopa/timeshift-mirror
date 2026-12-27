@@ -1,4 +1,4 @@
-package dev.local.delaycam;
+package com.jubinganga.timeshiftmirror;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
