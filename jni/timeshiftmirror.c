@@ -1,5 +1,5 @@
 /*
- * Delay Cam core: a ring buffer of camera preview frames (NV21) and an
+ * Timeshift Mirror core: a ring buffer of camera preview frames (NV21) and an
  * NV21 -> RGBA converter. The Java side pushes frames in as they arrive and
  * asks for "the frame from `delayMs` ago" on a render thread.
  *
@@ -15,7 +15,7 @@
 #include <string.h>
 #include <time.h>
 
-#define TAG "delaycam"
+#define TAG "timeshiftmirror"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;

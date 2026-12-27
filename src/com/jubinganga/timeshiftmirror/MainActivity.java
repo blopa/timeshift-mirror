@@ -1,8 +1,10 @@
 package com.jubinganga.timeshiftmirror;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -11,6 +13,7 @@ import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
@@ -31,11 +34,11 @@ import java.util.Locale;
 
 /**
  * Shows the camera full screen, delayed by a user-chosen number of seconds.
- * Frames go into a native ring buffer (jni/delaycam.c); a render thread asks
+ * Frames go into a native ring buffer (jni/timeshiftmirror.c); a render thread asks
  * the buffer for "the frame from N seconds ago" and the view draws it.
  */
 public class MainActivity extends Activity {
-    private static final String TAG = "DelayCam";
+    private static final String TAG = "TimeshiftMirror";
 
     private static final int MAX_DELAY_S = 60;
     /** Upper limit for preview frame memory; resolution/fps are lowered to fit. */
@@ -63,6 +66,7 @@ public class MainActivity extends Activity {
     private int extraRot = 0;       // manual rotation on top of the automatic one
     private boolean mirror = false;
     private boolean fill = false;   // false = fit (black bars), true = fill (crop)
+    private boolean askedForCamera; // the permission dialog is shown at most once per launch
 
     // ---- camera / pipeline state ----------------------------------------
     private Camera camera;
@@ -90,7 +94,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
-        prefs = getSharedPreferences("delaycam", MODE_PRIVATE);
+        prefs = getSharedPreferences("timeshiftmirror", MODE_PRIVATE);
         delaySec = clamp(prefs.getInt("delay", 10), 1, MAX_DELAY_S);
         cameraIndex = prefs.getInt("camera", 0);
         orientMode = clamp(prefs.getInt("orient", 0), 0, ORIENT_MODES.length - 1);
@@ -106,7 +110,27 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         hideSystemUi();
+        if (!hasCameraPermission()) return;
         startCamera();
+    }
+
+    /**
+     * Android 6+ (API 23) makes CAMERA a runtime permission for apps that target
+     * it; older systems grant it at install time. The permission dialog pauses and
+     * resumes this activity, so onResume() simply checks again afterwards.
+     */
+    private boolean hasCameraPermission() {
+        if (Build.VERSION.SDK_INT < 23) return true;
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            return true;
+        }
+        if (!askedForCamera) {
+            askedForCamera = true;
+            requestPermissions(new String[] { Manifest.permission.CAMERA }, 1);
+        } else {
+            setStatusText("Camera permission denied. Allow it in the system settings for this app.");
+        }
+        return false;
     }
 
     @Override
@@ -431,7 +455,7 @@ public class MainActivity extends Activity {
         running = true;
         renderThread = new Thread(new Runnable() {
             @Override public void run() { renderLoop(); }
-        }, "delaycam-render");
+        }, "timeshiftmirror-render");
         renderThread.start();
     }
 

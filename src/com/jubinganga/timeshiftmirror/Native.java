@@ -2,10 +2,10 @@ package com.jubinganga.timeshiftmirror;
 
 import android.graphics.Bitmap;
 
-/** Thin binding to libdelaycam.so (see jni/delaycam.c). */
+/** Thin binding to libtimeshiftmirror.so (see jni/timeshiftmirror.c). */
 final class Native {
     static {
-        System.loadLibrary("delaycam");
+        System.loadLibrary("timeshiftmirror");
     }
 
     private Native() {}
